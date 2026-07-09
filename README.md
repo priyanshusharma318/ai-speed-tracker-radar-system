@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # AI Speed Radar Enforcement System 🚨
 
 A production-grade, full-stack Speed Radar Enforcement application built for police departments. The system simulates a real-time AI computer vision and Doppler radar tracking pipeline that detects speeding vehicles, captures license plates via ALPR/OCR, writes tamper-proof hashes, and logs legal violation evidence packets.
@@ -98,3 +99,6 @@ Log in using one of the following shift officer details:
 1. **Live Camera Feed**: Change between `CAM-001` and `CAM-002` to see moving vehicles, green bounding boxes, dynamic speed measurements, and overspeed alerts.
 2. **Real-time websocket alarms**: When a vehicle crosses the red Doppler line exceeding the limit, a loud siren notification flashes across the top page allowing instant ticket review.
 3. **Evidence PDF Exports**: In the *Violation Logs* panel, select "PDF Download" to pull a ReportLab generated, signature-ready evidence folder with cropped plate image, vehicle coordinates, and immutable SHA-256 integrity hashes.
+=======
+# ai-speed-tracker-radar-system
+>>>>>>> ebea62e2cf6d347b6a930bc1bc504cb2d23df0d5
