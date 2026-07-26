@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.sqlite3
+backend/radar_system.db
+backend/static/evidence/*.jpg
+
+# Environment
+.env
+.venv
+env/
+venv/
+
+# Node / Frontend
+node_modules/
+dist/
+.ds_store

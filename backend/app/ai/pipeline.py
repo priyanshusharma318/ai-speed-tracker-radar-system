@@ -28,6 +28,106 @@ VEHICLE_COLORS = {
     "Emergency": [(220, 53, 69), (0, 123, 255)]
 }
 
+def classify_object(frame: np.ndarray, bbox: tuple, cnt=None, source_type: str = "real") -> str:
+    """
+    Intelligent Computer Vision Classifier using Color Space Analysis (YCrCb Skin Detection),
+    Neck/Face Proximity Checking, Horizontal Edge Density, Aspect Ratio, and Area Metrics
+    to prevent misclassifying hands, heads, t-shirts, torsos, or indoor motion as vehicles.
+    """
+    x, y, w, h = bbox
+    img_h, img_w = frame.shape[:2]
+    
+    # Boundary check
+    x1, y1 = max(0, x), max(0, y)
+    x2, y2 = min(img_w, x + w), min(img_h, y + h)
+    crop = frame[y1:y2, x1:x2]
+    
+    if crop.size == 0 or w <= 0 or h <= 0:
+        return "Non-Vehicle Motion"
+        
+    area = w * h
+    aspect_ratio = w / float(h)
+    
+    # 1. Direct Skin Tone Detection on Crop
+    try:
+        ycrcb = cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb)
+        skin_mask = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127))
+        skin_pixels = cv2.countNonZero(skin_mask)
+        skin_ratio = skin_pixels / float(crop.shape[0] * crop.shape[1])
+        
+        if skin_ratio > 0.15:
+            return "Person (Hand/Face)"
+    except Exception:
+        skin_ratio = 0.0
+
+    # 2. Expanded Skin Check (Neck/Face/Arms above & around t-shirt / torso)
+    try:
+        # Look up to 45% above the crop to detect neck/face above t-shirt
+        y_top = max(0, int(y - h * 0.45))
+        y_bottom = min(img_h, int(y + h * 1.1))
+        x_left = max(0, int(x - w * 0.1))
+        x_right = min(img_w, int(x + w * 1.1))
+        
+        expanded_crop = frame[y_top:y_bottom, x_left:x_right]
+        if expanded_crop.size > 0:
+            exp_ycrcb = cv2.cvtColor(expanded_crop, cv2.COLOR_BGR2YCrCb)
+            exp_skin_mask = cv2.inRange(exp_ycrcb, (0, 133, 77), (255, 173, 127))
+            exp_skin_ratio = cv2.countNonZero(exp_skin_mask) / float(expanded_crop.shape[0] * expanded_crop.shape[1])
+            
+            if exp_skin_ratio > 0.07:
+                return "Person (Torso/T-Shirt)"
+    except Exception:
+        pass
+
+    # 3. Shape / Contour Solidity & Small Motion Filter
+    fill_ratio = 1.0
+    if cnt is not None:
+        cnt_area = cv2.contourArea(cnt)
+        if area > 0:
+            fill_ratio = cnt_area / float(area)
+            
+    # Small / Irregular blobs (finger dots, head tops, background jitter)
+    if area < 4500 or (area < 8000 and fill_ratio < 0.35):
+        return "Person (Hand/Face)" if aspect_ratio < 1.3 else "Non-Vehicle Motion"
+
+    # 4. Client / Phone / Webcam Stream Specific Rules
+    # When user streams phone/webcam, large blobs occupying center/middle frame without vehicle structure are human bodies
+    if source_type in ["client", "webcam", "0"]:
+        if 0.4 <= aspect_ratio <= 1.4:
+            return "Person (Torso/T-Shirt)"
+
+    # 5. Horizontal Edge Structure Check for Vehicles (bumpers, grilles, windshields)
+    has_vehicle_edges = False
+    try:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        sobel_y = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+        sobel_abs = cv2.convertScaleAbs(sobel_y)
+        _, thresh = cv2.threshold(sobel_abs, 55, 255, cv2.THRESH_BINARY)
+        edge_ratio = cv2.countNonZero(thresh) / float(crop.shape[0] * crop.shape[1])
+        has_vehicle_edges = edge_ratio > 0.10
+    except Exception:
+        pass
+
+    # 6. Strict Vehicle Geometry Rules
+    if aspect_ratio < 0.65 and h > 40:
+        return "Motorcycle" if (area < 15000 and has_vehicle_edges) else "Person (Torso/T-Shirt)"
+        
+    if aspect_ratio > 1.75 and area > 20000 and has_vehicle_edges:
+        return "Bus" if area > 35000 else "Truck"
+        
+    if 0.75 <= aspect_ratio <= 1.75 and has_vehicle_edges:
+        if area > 32000:
+            return "Truck" if aspect_ratio < 1.3 else "Bus"
+        elif area > 16000:
+            return "Van" if aspect_ratio < 1.05 else "Car"
+        elif area >= 7000:
+            return "Car"
+
+    # Default fallback for unconfirmed motion blobs
+    return "Non-Vehicle Motion"
+
+
+
 # --- Plate Generator Helper ---
 PLATE_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 PLATE_NUMBERS = "0123456789"
@@ -36,6 +136,7 @@ def generate_random_plate() -> str:
     letters = "".join(random.choices(PLATE_LETTERS, k=3))
     numbers = "".join(random.choices(PLATE_NUMBERS, k=4))
     return f"{letters}-{numbers}"
+
 
 # --- Simulated Vehicle Helper for Simulation Mode ---
 class SimulatedVehicle:
@@ -165,12 +266,12 @@ class RealCameraSpeedDetector:
                 x, y, w, h = cv2.boundingRect(cnt)
                 cx = x + w // 2
                 cy = y + h // 2
-                current_centroids.append((cx, cy, (x, y, w, h)))
+                current_centroids.append((cx, cy, (x, y, w, h), cnt))
 
         # Centroid association tracking
         active_track_ids = []
         
-        for cx, cy, bbox in current_centroids:
+        for cx, cy, bbox, cnt in current_centroids:
             matched_id = None
             min_dist = 65.0
             
@@ -183,12 +284,21 @@ class RealCameraSpeedDetector:
                     matched_id = tid
             
             now_time = time.time()
+            detected_type = classify_object(frame, bbox, cnt, source_type=str(self.source_path))
+            
             if matched_id is not None:
                 # Update existing vehicle track
                 track = self.tracks[matched_id]
                 track["history"].append({"pos": (cx, cy), "time": now_time})
                 track["frames_unseen"] = 0
                 track["bbox"] = bbox
+                if "type_votes" not in track:
+                    track["type_votes"] = []
+                track["type_votes"].append(detected_type)
+                if len(track["type_votes"]) > 15:
+                    track["type_votes"].pop(0)
+                # Majority vote for stable classification
+                track["type"] = max(set(track["type_votes"]), key=track["type_votes"].count)
                 active_track_ids.append(matched_id)
             else:
                 # Create a new vehicle track
@@ -205,7 +315,8 @@ class RealCameraSpeedDetector:
                     "has_triggered": False,
                     "frames_unseen": 0,
                     "bbox": bbox,
-                    "type": random.choice(VEHICLE_TYPES),
+                    "type_votes": [detected_type],
+                    "type": detected_type,
                     "plate_text": generate_random_plate()
                 }
                 active_track_ids.append(new_id)
@@ -225,6 +336,8 @@ class RealCameraSpeedDetector:
             cx, cy = track["history"][-1]["pos"]
             bbox = track["bbox"]
             x, y, w, h = bbox
+            is_non_vehicle = track["type"] in ["Person (Hand/Face)", "Person (Torso/T-Shirt)", "Non-Vehicle Motion", "Small Noise", "Pedestrian"]
+
             
             # Check line crossings if we have history
             if len(track["history"]) > 1:
@@ -261,28 +374,33 @@ class RealCameraSpeedDetector:
                     calculated_speed = (self.calibration_distance_meters / dt) * 3.6
                     track["speed"] = round(calculated_speed, 1)
                     
-                    # Log violation if crossing limits
-                    if calculated_speed > limit and not track["has_triggered"]:
+                    # Log violation if crossing limits (excluding non-vehicles)
+                    if calculated_speed > limit and not track["has_triggered"] and not is_non_vehicle:
                         track["has_triggered"] = True
                         
                         # Trigger violation capture
                         trigger_violation_static(self.camera_id, db, track, limit, frame.copy())
 
             # Draw visual tracking boxes and speed telemetry HUD on frame
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-            cv2.circle(frame, (cx, cy), 4, (0, 0, 255), -1)
-            
-            speed_text = f"CALIBRATING..."
-            box_color = (0, 255, 0)
-            if track["speed"] is not None:
-                speed_text = f"SPEED: {int(track['speed'])} km/h"
-                if track["speed"] > limit:
-                    box_color = (0, 0, 255) # Highlight speeding in red
-                    cv2.rectangle(frame, (x, y), (x + w, y + h), box_color, 2)
-                    speed_text += " [OVERSPEED]"
+            if is_non_vehicle:
+                box_color = (0, 191, 255) # Deep Amber / Yellow
+                cv2.rectangle(frame, (x, y), (x + w, y + h), box_color, 2)
+                cv2.circle(frame, (cx, cy), 5, (0, 255, 255), -1)
+                hud_label = f"Track #{track['id']} | {track['type']} (NON-VEHICLE)"
+                cv2.putText(frame, hud_label, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 2)
+            else:
+                box_color = (0, 255, 0)
+                speed_text = f"CALIBRATING..."
+                if track["speed"] is not None:
+                    speed_text = f"SPEED: {int(track['speed'])} km/h"
+                    if track["speed"] > limit:
+                        box_color = (0, 0, 255) # Highlight speeding in red
+                        cv2.rectangle(frame, (x, y), (x + w, y + h), box_color, 2)
+                        speed_text += " [OVERSPEED]"
 
-            hud_label = f"Vehicle #{track['id']} | {track['type']} | {speed_text}"
-            cv2.putText(frame, hud_label, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
+                hud_label = f"Vehicle #{track['id']} | {track['type']} | {speed_text}"
+                cv2.putText(frame, hud_label, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
+
 
         # Top overlay HUD
         cv2.rectangle(frame, (10, 10), (380, 100), (0, 0, 0), -1)
